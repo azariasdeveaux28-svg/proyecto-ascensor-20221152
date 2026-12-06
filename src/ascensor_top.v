@@ -1,12 +1,14 @@
-// ascensor_top - ETAPA 4: FSM minima
-//  - Lee el piso real de los 3 finales de carrera.
-//  - Atiende UNA peticion: sube o baja hasta el piso pedido y se detiene.
-//  - Ignora botones mientras se mueve y el piso actual.
-//  Pendiente en etapas siguientes: cola, homing, reset, paro, fallo, display.
+// ascensor_top - ETAPA 5: cola de peticiones y paradas intermedias
+//  - Los botones se guardan en `pending` aunque la cabina este en movimiento.
+//  - Si hay una peticion en un piso por el que pasa, se detiene ahi.
+//  - En reposo elige la direccion: sigue la ultima si hay peticiones en ambos lados.
+//  - Al llegar a un piso espera DWELL_MS antes de atender lo siguiente.
+//  Pendiente en etapas siguientes: homing, reset, paro, fallo, display.
 module ascensor_top #(
     parameter CLK_HZ         = 50_000_000,
     parameter DEBOUNCE_MS    = 10,       // botones
     parameter FC_DEBOUNCE_MS = 5,        // finales de carrera
+    parameter DWELL_MS       = 1000,     // espera al llegar a un piso
     parameter DEAD_MS        = 50,       // tiempo muerto del puente H
     parameter FC_ACTIVE_LOW  = 0         // 1 si los finales de carrera son activos en bajo
 )(
@@ -54,44 +56,113 @@ module ascensor_top #(
                           fc[1] ? 2'd2 :
                           fc[2] ? 2'd3 : 2'd0;
 
-    // Peticion: gana el piso mas bajo si llegan varias a la vez
-    wire [1:0] pedido = btn_pulse[0] ? 2'd1 :
-                        btn_pulse[1] ? 2'd2 :
-                        btn_pulse[2] ? 2'd3 : 2'd0;
+    // ------------------------------------------------------------------
+    // Tiempos y estados
+    // ------------------------------------------------------------------
+    localparam integer T_DWELL = (CLK_HZ / 1000) * DWELL_MS;
+
+    localparam [1:0] S_IDLE   = 2'd0,
+                     S_SUBE   = 2'd1,
+                     S_BAJA   = 2'd2,
+                     S_PARADA = 2'd3;   // espera en el piso
+
+    reg [1:0]  estado;
+    reg [1:0]  ultimo_piso;     // 0 = desconocido, 1..3
+    reg        dir_up;          // ultima direccion de viaje
+    reg        salio;           // ya abandono el piso de origen
+    reg [2:0]  pending;         // peticiones guardadas
+    reg [2:0]  pend_n;          // variable temporal (bloqueante)
+    reg [31:0] tmr;
+
+    // Mascaras de pisos por encima / por debajo del piso actual
+    reg [2:0] m_up, m_dn;
+    always @(*) begin
+        case (ultimo_piso)
+            2'd1:    begin m_up = 3'b110; m_dn = 3'b000; end
+            2'd2:    begin m_up = 3'b100; m_dn = 3'b001; end
+            2'd3:    begin m_up = 3'b000; m_dn = 3'b011; end
+            default: begin m_up = 3'b000; m_dn = 3'b000; end
+        endcase
+    end
 
     // ------------------------------------------------------------------
     // FSM
     // ------------------------------------------------------------------
-    localparam [1:0] S_IDLE = 2'd0,
-                     S_SUBE = 2'd1,
-                     S_BAJA = 2'd2;
-
-    reg [1:0] estado;
-    reg [1:0] ultimo_piso;     // 0 = desconocido, 1..3
-    reg [1:0] destino;
-
     always @(posedge clk) begin
         if (!por_n) begin
             estado      <= S_IDLE;
             ultimo_piso <= 2'd0;
-            destino     <= 2'd0;
+            dir_up      <= 1'b1;
+            salio       <= 1'b0;
+            pending     <= 3'b000;
+            tmr         <= 32'd0;
         end else begin
+            // Las peticiones se guardan siempre
+            pend_n = pending | btn_pulse;
+
             if (piso_det != 2'd0) ultimo_piso <= piso_det;
+            tmr <= tmr + 1'b1;
 
             case (estado)
+                // -----------------------------------------------------
                 S_IDLE: begin
-                    if (pedido != 2'd0 && ultimo_piso != 2'd0 && pedido != ultimo_piso) begin
-                        destino <= pedido;
-                        estado  <= (pedido > ultimo_piso) ? S_SUBE : S_BAJA;
+                    tmr <= 32'd0;
+                    // Una peticion del piso actual se descarta
+                    if (ultimo_piso != 2'd0)
+                        pend_n[ultimo_piso - 1'b1] = 1'b0;
+
+                    if ((pend_n & m_up) != 3'b000 &&
+                        ((pend_n & m_dn) == 3'b000 || dir_up)) begin
+                        estado <= S_SUBE;
+                        dir_up <= 1'b1;
+                        salio  <= 1'b0;
+                    end else if ((pend_n & m_dn) != 3'b000) begin
+                        estado <= S_BAJA;
+                        dir_up <= 1'b0;
+                        salio  <= 1'b0;
                     end
                 end
 
-                // Se detiene al llegar al destino o, por seguridad, al tope
-                S_SUBE: if (piso_det == destino || piso_det == 2'd3) estado <= S_IDLE;
-                S_BAJA: if (piso_det == destino || piso_det == 2'd1) estado <= S_IDLE;
+                // -----------------------------------------------------
+                // Al llegar a un piso nuevo: para si hay peticion ahi o si es el tope
+                S_SUBE: begin
+                    if (piso_det == 2'd0) begin
+                        salio <= 1'b1;
+                    end else if (salio) begin
+                        salio <= 1'b0;
+                        if (pend_n[piso_det - 1'b1] || piso_det == 2'd3) begin
+                            pend_n[piso_det - 1'b1] = 1'b0;
+                            estado <= S_PARADA;
+                            tmr    <= 32'd0;
+                        end
+                    end
+                end
+
+                S_BAJA: begin
+                    if (piso_det == 2'd0) begin
+                        salio <= 1'b1;
+                    end else if (salio) begin
+                        salio <= 1'b0;
+                        if (pend_n[piso_det - 1'b1] || piso_det == 2'd1) begin
+                            pend_n[piso_det - 1'b1] = 1'b0;
+                            estado <= S_PARADA;
+                            tmr    <= 32'd0;
+                        end
+                    end
+                end
+
+                // -----------------------------------------------------
+                S_PARADA: begin
+                    if (tmr >= T_DWELL) begin
+                        tmr    <= 32'd0;
+                        estado <= S_IDLE;
+                    end
+                end
 
                 default: estado <= S_IDLE;
             endcase
+
+            pending <= pend_n;
         end
     end
 
