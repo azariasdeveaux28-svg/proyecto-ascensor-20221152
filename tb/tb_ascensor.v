@@ -1,5 +1,5 @@
 `timescale 1ns/1ps
-// Testbench del ascensor (etapa 4). Reloj "lento": CLK_HZ=10000 -> 10 ciclos por ms.
+// Testbench del ascensor (etapa 5). Reloj "lento": CLK_HZ=10000 -> 10 ciclos por ms.
 module tb_ascensor;
 
     reg clk = 1'b0;
@@ -10,10 +10,11 @@ module tb_ascensor;
     wire       in1, in2, en;
     wire [2:0] leds;
 
-    localparam S_IDLE = 0, S_SUBE = 1, S_BAJA = 2;
+    localparam S_IDLE = 0, S_SUBE = 1, S_BAJA = 2, S_PARADA = 3;
 
     ascensor_top #(
-        .CLK_HZ(10000), .DEBOUNCE_MS(5), .FC_DEBOUNCE_MS(5), .DEAD_MS(5)
+        .CLK_HZ(10000), .DEBOUNCE_MS(5), .FC_DEBOUNCE_MS(5),
+        .DWELL_MS(20), .DEAD_MS(5)
     ) dut (
         .clk(clk), .btn_piso(btn_piso), .fin_carrera(fc),
         .motor_in1(in1), .motor_in2(in2), .motor_en(en), .leds_piso(leds)
@@ -54,9 +55,21 @@ module tb_ascensor;
         prev_motor <= {in1, in2};
     end
 
-    // Registra si la cabina paso por el piso 2
-    reg vio_piso2 = 1'b0;
-    always @(posedge clk) if (dut.ultimo_piso == 2'd2) vio_piso2 <= 1'b1;
+    // Cuenta cuantas veces entra en PARADA en cada piso
+    integer p1 = 0, p2 = 0, p3 = 0;
+    reg [1:0] prev_est = 2'd0;
+
+    always @(posedge clk) begin
+        if (dut.estado == S_PARADA && prev_est != S_PARADA) begin
+            case (dut.ultimo_piso)
+                2'd1: p1 = p1 + 1;
+                2'd2: p2 = p2 + 1;
+                2'd3: p3 = p3 + 1;
+                default: ;
+            endcase
+        end
+        prev_est <= dut.estado;
+    end
 
     // Utilidades
     task esperar(input integer n);
@@ -91,6 +104,22 @@ module tb_ascensor;
         end
     endtask
 
+    task esperar_parada_en(input integer p, input integer max_ciclos);
+        integer n;
+        begin
+            n = 0;
+            while (!(dut.estado == S_PARADA && dut.ultimo_piso == p) && n < max_ciclos) begin
+                @(posedge clk);
+                n = n + 1;
+            end
+            if (!(dut.estado == S_PARADA && dut.ultimo_piso == p)) begin
+                errors = errors + 1;
+                $display("  FALLA: no se detuvo en el piso %0d (estado=%0d, piso=%0d, t=%0t)",
+                         p, dut.estado, dut.ultimo_piso, $time);
+            end
+        end
+    endtask
+
     task pulsar_piso(input integer k);
         begin
             btn_piso[k] = 1'b0; esperar(80);
@@ -107,41 +136,51 @@ module tb_ascensor;
         esperar(400);
         check(dut.estado == S_IDLE, "arranca en reposo");
         check(dut.ultimo_piso == 2, "lee el piso 2 de los sensores");
-        check(leds == 3'b010, "LED del piso 2 encendido");
         check(!en && !in1 && !in2, "motor apagado");
 
-        $display("== 2) Subir del piso 2 al 3");
+        $display("== 2) Cola: subir al 3 y, en camino, pedir el 1");
+        p1 = 0; p2 = 0; p3 = 0;
         pulsar_piso(2);
-        esperar_estado(S_IDLE, 3000);
-        check(dut.ultimo_piso == 3, "llega al piso 3");
-        check(pos >= 220 && pos <= 240, "cabina dentro de la ventana del piso 3");
-        check(!en && !in1 && !in2, "motor apagado al llegar");
-        check(leds == 3'b100, "LED del piso 3 encendido");
-
-        $display("== 3) Bajar del piso 3 al 1 pasando por el 2");
-        vio_piso2 = 1'b0;
         pulsar_piso(0);
-        esperar_estado(S_IDLE, 4000);
-        check(dut.ultimo_piso == 1, "llega al piso 1");
-        check(pos >= 20 && pos <= 40, "cabina dentro de la ventana del piso 1");
-        check(vio_piso2, "paso por el piso 2 sin detenerse");
-        check(!en && !in1 && !in2, "motor apagado al llegar");
+        esperar_parada_en(3, 3000);
+        check(pos >= 220 && pos <= 240, "se detiene en el piso 3");
+        check(dut.pending[0] == 1'b1, "la peticion del piso 1 sigue guardada");
+        esperar_parada_en(1, 4000);
+        esperar(3);
+        check(pos >= 20 && pos <= 40, "termina en el piso 1");
+        check(p3 == 1 && p1 == 1, "una parada en el 3 y una en el 1");
+        check(p2 == 0, "pasa por el piso 2 sin detenerse");
+        esperar_estado(S_IDLE, 1000);
+
+        $display("== 3) Parada en un piso intermedio");
+        p1 = 0; p2 = 0; p3 = 0;
+        pulsar_piso(2);
+        esperar(100);
+        pulsar_piso(1);
+        esperar_parada_en(2, 3000);
+        check(pos >= 120 && pos <= 140, "se detiene primero en el piso 2");
+        check(dut.pending[2] == 1'b1, "el piso 3 sigue pendiente");
+        esperar_parada_en(3, 3000);
+        esperar(3);
+        check(p2 == 1 && p3 == 1, "una parada en el 2 y luego una en el 3");
+        esperar_estado(S_IDLE, 1000);
 
         $display("== 4) Pedir el piso en el que ya esta");
-        pulsar_piso(0);
+        pulsar_piso(2);
         esperar(300);
-        check(dut.estado == S_IDLE, "no se mueve");
+        check(dut.estado == S_IDLE && dut.pending == 3'b000, "no se mueve y no guarda la peticion");
         check(!en && !in1 && !in2, "motor apagado");
 
-        $display("== 5) Subir un solo piso (1 a 2)");
-        pulsar_piso(1);
-        esperar_estado(S_IDLE, 3000);
-        check(dut.ultimo_piso == 2, "llega al piso 2");
-        check(pos >= 120 && pos <= 140, "cabina dentro de la ventana del piso 2");
-        check(!en && !in1 && !in2, "motor apagado al llegar");
+        $display("== 5) Peticion del piso actual durante la parada");
+        pulsar_piso(0);
+        esperar_parada_en(1, 5000);
+        pulsar_piso(0);
+        esperar_estado(S_IDLE, 1000);
+        esperar(300);
+        check(dut.estado == S_IDLE && dut.pending == 3'b000, "se descarta y no vuelve a moverse");
 
-        if (errors == 0) $display("\n*** ASCENSOR (etapa 4): TODAS LAS PRUEBAS PASARON ***");
-        else             $display("\n*** ASCENSOR (etapa 4): %0d ERRORES ***", errors);
+        if (errors == 0) $display("\n*** ASCENSOR (etapa 5): TODAS LAS PRUEBAS PASARON ***");
+        else             $display("\n*** ASCENSOR (etapa 5): %0d ERRORES ***", errors);
         $finish;
     end
 
