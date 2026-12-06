@@ -1,0 +1,155 @@
+`timescale 1ns/1ps
+// Testbench del ascensor (etapa 4). Reloj "lento": CLK_HZ=10000 -> 10 ciclos por ms.
+module tb_ascensor;
+
+    reg clk = 1'b0;
+    always #5 clk = ~clk;
+
+    reg  [2:0] btn_piso = 3'b111;
+    wire [2:0] fc;
+    wire       in1, in2, en;
+    wire [2:0] leds;
+
+    localparam S_IDLE = 0, S_SUBE = 1, S_BAJA = 2;
+
+    ascensor_top #(
+        .CLK_HZ(10000), .DEBOUNCE_MS(5), .FC_DEBOUNCE_MS(5), .DEAD_MS(5)
+    ) dut (
+        .clk(clk), .btn_piso(btn_piso), .fin_carrera(fc),
+        .motor_in1(in1), .motor_in2(in2), .motor_en(en), .leds_piso(leds)
+    );
+
+    // Modelo de la cabina: posicion 0..260, pisos en 30, 130 y 230
+    // (ventana de +-10 alrededor de cada piso), 1 unidad cada 8 ciclos
+    integer pos = 130;
+    integer div = 0;
+
+    always @(posedge clk) begin
+        div = div + 1;
+        if (div >= 8) begin
+            div = 0;
+            if (en && in1 && !in2 && pos < 260)      pos = pos + 1;
+            else if (en && in2 && !in1 && pos > 0)   pos = pos - 1;
+        end
+    end
+
+    assign fc = { (pos >= 220 && pos <= 240),
+                  (pos >= 120 && pos <= 140),
+                  (pos >= 20  && pos <= 40) };
+
+    // Monitores de seguridad del puente H
+    integer errors = 0;
+    reg [1:0] prev_motor = 2'b00;
+
+    always @(posedge clk) begin
+        if (in1 && in2) begin
+            errors = errors + 1;
+            $display("ERROR: IN1 e IN2 activos a la vez (t=%0t)", $time);
+        end
+        if ((prev_motor == 2'b10 && {in1, in2} == 2'b01) ||
+            (prev_motor == 2'b01 && {in1, in2} == 2'b10)) begin
+            errors = errors + 1;
+            $display("ERROR: inversion de giro sin tiempo muerto (t=%0t)", $time);
+        end
+        prev_motor <= {in1, in2};
+    end
+
+    // Registra si la cabina paso por el piso 2
+    reg vio_piso2 = 1'b0;
+    always @(posedge clk) if (dut.ultimo_piso == 2'd2) vio_piso2 <= 1'b1;
+
+    // Utilidades
+    task esperar(input integer n);
+        begin
+            repeat (n) @(posedge clk);
+        end
+    endtask
+
+    task check(input cond, input [8*60:1] msg);
+        begin
+            if (cond) $display("  ok   : %0s", msg);
+            else begin
+                errors = errors + 1;
+                $display("  FALLA: %0s (t=%0t)", msg, $time);
+            end
+        end
+    endtask
+
+    task esperar_estado(input integer est, input integer max_ciclos);
+        integer n;
+        begin
+            n = 0;
+            while (dut.estado != est && n < max_ciclos) begin
+                @(posedge clk);
+                n = n + 1;
+            end
+            if (dut.estado != est) begin
+                errors = errors + 1;
+                $display("  FALLA: no llego al estado %0d (estado=%0d, t=%0t)",
+                         est, dut.estado, $time);
+            end
+        end
+    endtask
+
+    task pulsar_piso(input integer k);
+        begin
+            btn_piso[k] = 1'b0; esperar(80);
+            btn_piso[k] = 1'b1; esperar(80);
+        end
+    endtask
+
+    // Secuencia de pruebas
+    initial begin
+        $dumpfile("tb_ascensor.vcd");
+        $dumpvars(0, tb_ascensor);
+
+        $display("== 1) Arranque con la cabina en el piso 2");
+        esperar(400);
+        check(dut.estado == S_IDLE, "arranca en reposo");
+        check(dut.ultimo_piso == 2, "lee el piso 2 de los sensores");
+        check(leds == 3'b010, "LED del piso 2 encendido");
+        check(!en && !in1 && !in2, "motor apagado");
+
+        $display("== 2) Subir del piso 2 al 3");
+        pulsar_piso(2);
+        esperar_estado(S_IDLE, 3000);
+        check(dut.ultimo_piso == 3, "llega al piso 3");
+        check(pos >= 220 && pos <= 240, "cabina dentro de la ventana del piso 3");
+        check(!en && !in1 && !in2, "motor apagado al llegar");
+        check(leds == 3'b100, "LED del piso 3 encendido");
+
+        $display("== 3) Bajar del piso 3 al 1 pasando por el 2");
+        vio_piso2 = 1'b0;
+        pulsar_piso(0);
+        esperar_estado(S_IDLE, 4000);
+        check(dut.ultimo_piso == 1, "llega al piso 1");
+        check(pos >= 20 && pos <= 40, "cabina dentro de la ventana del piso 1");
+        check(vio_piso2, "paso por el piso 2 sin detenerse");
+        check(!en && !in1 && !in2, "motor apagado al llegar");
+
+        $display("== 4) Pedir el piso en el que ya esta");
+        pulsar_piso(0);
+        esperar(300);
+        check(dut.estado == S_IDLE, "no se mueve");
+        check(!en && !in1 && !in2, "motor apagado");
+
+        $display("== 5) Subir un solo piso (1 a 2)");
+        pulsar_piso(1);
+        esperar_estado(S_IDLE, 3000);
+        check(dut.ultimo_piso == 2, "llega al piso 2");
+        check(pos >= 120 && pos <= 140, "cabina dentro de la ventana del piso 2");
+        check(!en && !in1 && !in2, "motor apagado al llegar");
+
+        if (errors == 0) $display("\n*** ASCENSOR (etapa 4): TODAS LAS PRUEBAS PASARON ***");
+        else             $display("\n*** ASCENSOR (etapa 4): %0d ERRORES ***", errors);
+        $finish;
+    end
+
+    // Seguridad: corta la simulacion si algo se cuelga
+    initial begin
+        #20_000_000;
+        $display("TIMEOUT GLOBAL");
+        $finish;
+    end
+
+endmodule
