@@ -1,0 +1,4 @@
+sim.out
+*.vcd
+impl/
+*.fs
