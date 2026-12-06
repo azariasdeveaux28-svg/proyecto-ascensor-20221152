@@ -1,22 +1,24 @@
 `timescale 1ns/1ps
-// Testbench del ascensor (etapa 5). Reloj "lento": CLK_HZ=10000 -> 10 ciclos por ms.
+// Testbench del ascensor (etapa 6). Reloj "lento": CLK_HZ=10000 -> 10 ciclos por ms.
 module tb_ascensor;
 
     reg clk = 1'b0;
     always #5 clk = ~clk;
 
-    reg  [2:0] btn_piso = 3'b111;
+    reg  [2:0] btn_piso  = 3'b111;
+    reg        btn_reset = 1'b1;
     wire [2:0] fc;
     wire       in1, in2, en;
     wire [2:0] leds;
 
-    localparam S_IDLE = 0, S_SUBE = 1, S_BAJA = 2, S_PARADA = 3;
+    localparam S_INIT = 0, S_HOMING = 1, S_IDLE = 2, S_SUBE = 3,
+               S_BAJA = 4, S_PARADA = 5;
 
     ascensor_top #(
         .CLK_HZ(10000), .DEBOUNCE_MS(5), .FC_DEBOUNCE_MS(5),
         .DWELL_MS(20), .DEAD_MS(5)
     ) dut (
-        .clk(clk), .btn_piso(btn_piso), .fin_carrera(fc),
+        .clk(clk), .btn_piso(btn_piso), .btn_reset(btn_reset), .fin_carrera(fc),
         .motor_in1(in1), .motor_in2(in2), .motor_en(en), .leds_piso(leds)
     );
 
@@ -57,7 +59,7 @@ module tb_ascensor;
 
     // Cuenta cuantas veces entra en PARADA en cada piso
     integer p1 = 0, p2 = 0, p3 = 0;
-    reg [1:0] prev_est = 2'd0;
+    reg [2:0] prev_est = 3'd0;
 
     always @(posedge clk) begin
         if (dut.estado == S_PARADA && prev_est != S_PARADA) begin
@@ -127,6 +129,13 @@ module tb_ascensor;
         end
     endtask
 
+    task pulsar_reset;
+        begin
+            btn_reset = 1'b0; esperar(80);
+            btn_reset = 1'b1; esperar(80);
+        end
+    endtask
+
     // Secuencia de pruebas
     initial begin
         $dumpfile("tb_ascensor.vcd");
@@ -171,16 +180,37 @@ module tb_ascensor;
         check(dut.estado == S_IDLE && dut.pending == 3'b000, "no se mueve y no guarda la peticion");
         check(!en && !in1 && !in2, "motor apagado");
 
-        $display("== 5) Peticion del piso actual durante la parada");
+        $display("== 5) Reset con la cabina en movimiento (entre pisos)");
         pulsar_piso(0);
-        esperar_parada_en(1, 5000);
-        pulsar_piso(0);
+        esperar(300);
+        check(dut.estado == S_BAJA, "bajando antes del reset");
+        check(pos > 140 && pos < 220, "la cabina esta entre el piso 3 y el 2");
+        pulsar_reset;
+        check(!en && !in1 && !in2, "el reset apaga el motor");
+        check(dut.pending == 3'b000, "el reset borra las peticiones");
+        esperar_parada_en(2, 4000);
+        check(pos >= 120 && pos <= 140, "homing: baja hasta el primer piso que encuentra (2)");
         esperar_estado(S_IDLE, 1000);
         esperar(300);
-        check(dut.estado == S_IDLE && dut.pending == 3'b000, "se descarta y no vuelve a moverse");
+        check(dut.estado == S_IDLE, "queda en reposo, sin atender la peticion borrada");
+        check(!en && !in1 && !in2, "motor apagado");
 
-        if (errors == 0) $display("\n*** ASCENSOR (etapa 5): TODAS LAS PRUEBAS PASARON ***");
-        else             $display("\n*** ASCENSOR (etapa 5): %0d ERRORES ***", errors);
+        $display("== 6) Reset con la cabina entre el piso 1 y el 2");
+        pos = 80;
+        pulsar_reset;
+        esperar_parada_en(1, 4000);
+        check(pos >= 20 && pos <= 40, "homing: baja hasta el piso 1");
+        esperar_estado(S_IDLE, 1000);
+        check(leds == 3'b001, "LED del piso 1 encendido");
+
+        $display("== 7) Reset en reposo, con la cabina en un piso");
+        pulsar_reset;
+        esperar(400);
+        check(dut.estado == S_IDLE && dut.ultimo_piso == 1, "vuelve a reposo en el mismo piso");
+        check(!en && !in1 && !in2, "no hace homing, motor apagado");
+
+        if (errors == 0) $display("\n*** ASCENSOR (etapa 6): TODAS LAS PRUEBAS PASARON ***");
+        else             $display("\n*** ASCENSOR (etapa 6): %0d ERRORES ***", errors);
         $finish;
     end
 
