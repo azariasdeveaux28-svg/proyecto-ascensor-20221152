@@ -31,8 +31,8 @@ module tb_ascensor;
         .leds_piso(leds), .led_paro(led_paro), .led_fallo(led_fallo), .seg(seg)
     );
 
-    // Segunda instancia con display de anodo comun: sus segmentos deben ser
-    // siempre el complemento de los de la primera (recibe las mismas entradas).
+    // Segunda instancia con display de anodo comun (SEG_ACTIVE_LOW=1). Solo se usa
+    // para comprobar la polaridad de sus segmentos.
     wire [6:0] seg2;
     ascensor_top #(
         .CLK_HZ(10000), .DEBOUNCE_MS(5), .FC_DEBOUNCE_MS(5),
@@ -83,17 +83,25 @@ module tb_ascensor;
         prev_motor <= {in1, in2};
     end
 
-    // Monitor de polaridad del display (a partir de que pase el reset inicial)
+    // Monitor de polaridad del display. Se evalua en el flanco de bajada (mitad
+    // del ciclo, con todo estable) y compara cada salida contra el valor interno
+    // de SU PROPIA instancia, sin cruzar una instancia con la otra:
+    //   - dut  (catodo comun): seg  debe ser igual a seg_alto
+    //   - dut2 (anodo comun):  seg2 debe ser el complemento de seg_alto
     reg mon = 1'b0;
     initial begin
         #2000;
         mon = 1'b1;
     end
 
-    always @(posedge clk) begin
-        if (mon && seg2 !== ~seg) begin
+    always @(negedge clk) begin
+        if (mon && seg !== dut.seg_alto) begin
             errors = errors + 1;
-            $display("ERROR: seg2 no es el complemento de seg (t=%0t)", $time);
+            $display("ERROR: seg no coincide con seg_alto (t=%0t)", $time);
+        end
+        if (mon && seg2 !== ~dut2.seg_alto) begin
+            errors = errors + 1;
+            $display("ERROR: seg2 no es el complemento de seg_alto (t=%0t)", $time);
         end
     end
 
