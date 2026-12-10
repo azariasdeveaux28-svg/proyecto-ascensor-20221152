@@ -52,7 +52,3 @@ Los testbenches usan un reloj lento (`CLK_HZ=10000`) y un modelo simple de la
 cabina para comprobar subir y bajar, cola de peticiones, paro, fallos, homing,
 display y que el puente H nunca active ambas salidas.
 
-## Creditos
-Desarrollado como proyecto de la asignatura, con asistencia de Claude (Anthropic)
-para la escritura y revision del codigo.# Ascensor de 3 pisos
-Proyecto final de Sistemas Digitales con FPGA.
